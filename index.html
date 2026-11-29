@@ -1187,7 +1187,9 @@ body:has(#welcome-screen:not(.hidden)){overflow:hidden}
 .device-intro{position:absolute;pointer-events:none;z-index:3;transition:opacity var(--dur-med) ease}
 .device-wrap:not(.device-intro-playing):not(.device-intro-done) .device-intro{display:none}
 .device-wrap.device-intro-playing:not(.device-intro-live) .device-intro{opacity:0}
-.device-wrap.device-intro-playing .device-img,.device-wrap.device-intro-playing .fader-tracks{opacity:0!important;transition:none!important}
+/* .001, not 0: a fully transparent layer is skipped at paint, so on a cold load (no decoded-image
+   cache) the device would rasterize for the first time in the handoff frame = one-frame hitch on iOS */
+.device-wrap.device-intro-playing .device-img,.device-wrap.device-intro-playing .fader-tracks{opacity:.001!important;transition:none!important}
 /* reveal the live device at once (onboarding's own opacity transition would fade it in under the fading canvas) */
 .device-wrap.device-intro-handoff .device-img,.device-wrap.device-intro-handoff .fader-tracks{transition:none!important}
 .device-wrap.device-intro-done .device-intro{opacity:0}
@@ -7574,7 +7576,11 @@ function playDeviceIntro() {
     void wrap.offsetWidth;   // commit opacity 1 with transitions off, then restore them
     requestAnimationFrame(() => wrap.classList.remove('device-intro-handoff'));
     // after the canvas fade-out (--dur-med)
-    setTimeout(() => { wrap.classList.add('device-intro-gone'); release(); }, 400);
+    // freeing the ~76 MB bitmap can stall a phone (GC): do it once the page is idle, not mid-fade
+    setTimeout(() => {
+      wrap.classList.add('device-intro-gone');
+      if (window.requestIdleCallback) requestIdleCallback(release, { timeout: 1200 }); else setTimeout(release, 1200);
+    }, 400);
     const after = _deviceIntroAfter;   // a welcome exit that arrived mid-intro
     _deviceIntroAfter = null;
     after?.();
@@ -7583,7 +7589,10 @@ function playDeviceIntro() {
   wrap.classList.add('device-intro-playing');
   // slow decode (weak phone): give up and keep the static device rather than leave it hidden
   guard = setTimeout(finish, 700);
-  sp.decode().then(() => {
+  // decode the static device too: it appears in the handoff frame, and on a cold load it would
+  // otherwise decode right there (smooth after a reload only because the decoded image is cached)
+  const img = wrap.querySelector('.device-img');
+  Promise.all([sp.decode(), img?.decode?.().catch(() => {})]).then(() => {
     if (ended) return;
     clearTimeout(guard);
     if (document.hidden) { finish(); return; }
