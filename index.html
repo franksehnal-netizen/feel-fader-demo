@@ -3375,6 +3375,9 @@ function reflectDirty() {
   // there and back) returns to the synced config — same rule as undo.
   if (dirty && _syncedConfigSnapshot && configSignature(cfg) === configSignature(_syncedConfigSnapshot)) dirty = false;
   if (!dirty) _unsentLiveHintShown = false;
+  // Every edit ends here, with or without a full render() – so none can miss the
+  // autosave (steppers and typed CC values did, click-path audit 2026-12-26).
+  cfgAutosave();
   recordConfigCheckpoint();
   if (dirty && _sendConfirmed) {
     _sendConfirmed = false;
@@ -3777,17 +3780,17 @@ function keyswitchBody(bi) {
       <div class="field-block">
         <span class="field-label">From</span>
         <div class="stepper ks-bound-stepper">
-          <button class="step-btn" onclick="setKsBound(${bi},'lo',${lo-1})" aria-label="Decrease keyswitch range start">−</button><div class="stepper-sep"></div>
+          <button class="step-btn" onclick="stepKsBound(${bi},'lo',-1)" aria-label="Decrease keyswitch range start">−</button><div class="stepper-sep"></div>
           <span class="ks-stepval" id="ks-od-${bi}">${noteName(lo)} · ${lo}</span>
-          <button class="step-btn" onclick="setKsBound(${bi},'lo',${lo+1})" aria-label="Increase keyswitch range start">+</button>
+          <button class="step-btn" onclick="stepKsBound(${bi},'lo',1)" aria-label="Increase keyswitch range start">+</button>
         </div>
       </div>
       <div class="field-block">
         <span class="field-label">To</span>
         <div class="stepper ks-bound-stepper">
-          <button class="step-btn" onclick="setKsBound(${bi},'hi',${hi-1})" aria-label="Decrease keyswitch range end">−</button><div class="stepper-sep"></div>
+          <button class="step-btn" onclick="stepKsBound(${bi},'hi',-1)" aria-label="Decrease keyswitch range end">−</button><div class="stepper-sep"></div>
           <span class="ks-stepval" id="ks-do-${bi}">${noteName(hi)} · ${hi}</span>
-          <button class="step-btn" onclick="setKsBound(${bi},'hi',${hi+1})" aria-label="Increase keyswitch range end">+</button>
+          <button class="step-btn" onclick="stepKsBound(${bi},'hi',1)" aria-label="Increase keyswitch range end">+</button>
         </div>
       </div>
       <div class="field-block" style="align-self:flex-end">
@@ -4593,7 +4596,19 @@ function _captureBegin(target){
 function cancelKeyCapture(){   // Esc / klik mimo / blur (audit I4)
   if (!_keyCapture) return;
   _keyCapture = null;
-  render();   // vrátí původní label z cfg
+  afterPointerPress(() => { if (!_keyCapture) render(); else restoreCaptureLabels(); });   // vrátí původní label z cfg
+}
+// The click that cancelled one capture may have started another: put the idle
+// fields back without a render(), which would wipe the running one's prompt.
+function restoreCaptureLabels() {
+  const running = _captureEl();
+  document.querySelectorAll('.ui-keycap.capturing').forEach(el => {
+    if (el === running) return;
+    el.classList.remove('capturing');
+    if (el.id === 'macro-capture') { updateMacroUI(); return; }
+    const [, bi, which] = el.id.split('-');
+    el.textContent = keyComboLabel(which === 'cw' ? cfg.banks[bi].nav_keys_cw || [0x52] : cfg.banks[bi].nav_keys_ccw || [0x51]);
+  });
 }
 function startKeyCapture(bi, which){ _captureBegin({ bi, which }); }
 function startMacroCapture(bi = activeBank){
@@ -4631,6 +4646,31 @@ window.addEventListener('pointerdown', e => {   // klik mimo capture tlačítko 
 });
 window.addEventListener('blur', () => cancelKeyCapture());
 
+// A blur/change/pointerdown handler that rebuilds DOM runs between mousedown and
+// click: the pressed element disappears and the click is lost (click-path audit
+// 2026-12-26). Such a rebuild waits here until the press is over; with no press
+// in progress (keyboard, script) it runs right away.
+let _pointerPressed = false, _nativeDrag = false;
+const _afterPress = [];
+let _pressEndTimer = null;
+function afterPointerPress(fn) {
+  if (_pointerPressed) _afterPress.push(fn); else fn();
+}
+function endPointerPress() {
+  clearTimeout(_pressEndTimer);
+  _pressEndTimer = setTimeout(() => {   // after the click event, which follows mouseup in the same task
+    _pointerPressed = false;
+    _afterPress.splice(0).forEach(fn => fn());
+  }, 0);
+}
+// mousedown/mouseup too: on touch they are emulated after pointerup, and blur comes with them.
+['pointerdown','mousedown'].forEach(type => window.addEventListener(type, () => { clearTimeout(_pressEndTimer); _pointerPressed = true; _nativeDrag = false; }, true));
+['pointerup','mouseup'].forEach(type => window.addEventListener(type, endPointerPress, true));
+// A native drag cancels the pointer but still needs its source element until the drop.
+window.addEventListener('dragstart', () => { _nativeDrag = true; }, true);
+window.addEventListener('pointercancel', () => setTimeout(() => { if (!_nativeDrag) endPointerPress(); }, 0), true);
+['dragend','drop'].forEach(type => window.addEventListener(type, () => { _nativeDrag = false; endPointerPress(); }, true));
+
 // BANKS
 function selectBank(i, event){
   activeBank=i; renderPanels(); renderUacc(); runValidation(); setActiveTab(i);
@@ -4653,7 +4693,7 @@ function onBankRename(bi, val) {
   // finding C9, 2026-07-20).
   cfg.banks[bi].name = val.trim().slice(0,24) || ('Bank ' + (bi+1));
   dirty = true;
-  renderBankTabs();
+  afterPointerPress(renderBankTabs);   // "change" fires on the mousedown of the next click, often on a tab
   runValidation();
 }
 
@@ -4873,9 +4913,13 @@ function removeBank(bi) {
       cfg.banks.splice(bi, 1);
       if (activeBank >= cfg.banks.length) activeBank = cfg.banks.length - 1;
       dirty = true; render();
+      const copies = () => cfg.banks.filter(bank => configSignature(bank) === configSignature(removed)).length;
+      const copiesLeft = copies();
       toast('i', `“${bankName}” deleted`, {
         label: 'Undo',
         onClick: () => {
+          if (copies() > copiesLeft) { toast('i', `“${bankName}” is already back`); return; }   // Ctrl+Z was faster
+          if (cfg.banks.length >= MAX_BANKS) { toast('e', `${t('toast.bank_max')} – delete one to make room for “${bankName}”`); return; }
           cfg.banks.splice(Math.min(bi, cfg.banks.length), 0, removed);
           activeBank = Math.min(bi, cfg.banks.length - 1);
           dirty = true; render();
@@ -4978,6 +5022,13 @@ function setKsBound(bi, which, val) {
   ksLiveRefresh(bi, true, true);
   runValidation();
 }
+// The step starts from the current range: ksLiveRefresh() keeps these buttons in
+// the DOM, so a value baked into onclick would be stale after the first click.
+function stepKsBound(bi, which, delta) {
+  const notes = cfg.banks[bi].ks_notes || [];
+  const current = notes.length ? (which === 'lo' ? Math.min(...notes) : Math.max(...notes)) : 0;
+  setKsBound(bi, which, current + delta);
+}
 function moveKsNote(bi, index, delta) {
   const notes = cfg.banks[bi].ks_notes || [];
   const next = index + delta;
@@ -5011,8 +5062,12 @@ function startKsNameEdit(bi, index) {
       if (value) names[note] = value; else delete names[note];
       if (value !== (bank.ks_names?.[note] || '')) { setKsNames(bank, names); dirty = true; }
     }
-    ksLiveRefresh(bi); runValidation();
-    document.querySelector(`#ks-tags-${bi} [data-sequence-index="${index}"]`)?.focus();
+    runValidation();
+    const byPointer = _pointerPressed;   // the click decides where the focus goes
+    afterPointerPress(() => {
+      ksLiveRefresh(bi);
+      if (!byPointer) document.querySelector(`#ks-tags-${bi} [data-sequence-index="${index}"]`)?.focus();
+    });
   };
   input.addEventListener('keydown', event => {
     event.stopPropagation();
@@ -5311,7 +5366,7 @@ function handleDirtyAction() {
 function handlePrimaryAction() {
   const welcome = document.getElementById('welcome-screen');
   if (welcome && !welcome.classList.contains('hidden') && !welcome.classList.contains('connecting')) {
-    return _welcomeUnsupported ? skipWelcome({intro:true}) : doStart();
+    return _welcomeUnsupported || welcomeGuardsEdits() ? skipWelcome({intro:true}) : doStart();
   }
   return handleDirtyAction();
 }
@@ -6164,12 +6219,15 @@ async function loadConfigFromDevice() {
   renderConnState();
 }
 
+// The welcome is open over an editor with unsent edits ("Show intro again"):
+// "Connect & load" would replace them, so the main button only leads back.
+function welcomeGuardsEdits() { return _welcomeExited && dirty; }
 function updateWelcomeSkip() {
   // "Continue without device" is meaningless once a device is present — hide it then;
   // keep it only when no device is detected (real no-device / MIDI-detection quirk).
   const skip = document.querySelector('.welcome-skip');
   // Unsupported browser: the primary CTA itself is "Try without device".
-  const visible = !(_ffConnected || _serialPort || _welcomeUnsupported);
+  const visible = !(_ffConnected || _serialPort || _welcomeUnsupported || welcomeGuardsEdits());
   if (skip) { skip.classList.toggle('welcome-skip-off', !visible); skip.inert = !visible; }
   document.getElementById('welcome-text-block')?.classList.toggle('welcome-has-skip',visible);
 }
@@ -6218,7 +6276,7 @@ function alignGreetingToController(el) {
 }
 function showStartBtn() {
   const btn = document.getElementById('send-btn');
-  if (btn) { btn.classList.add('show'); btn.disabled = false; btn.textContent = _welcomeUnsupported ? 'Try without device' : 'Connect & load'; }
+  if (btn) { btn.classList.add('show'); btn.disabled = false; btn.textContent = welcomeGuardsEdits() ? 'Back to editor' : _welcomeUnsupported ? 'Try without device' : 'Connect & load'; }
   const msg = document.getElementById('welcome-start-msg');
   if (msg) { msg.textContent = ''; msg.removeAttribute('title'); }
   updateWelcomeSkip();
@@ -6356,6 +6414,13 @@ async function _onDeviceConnected() {
     }
     return;
   }
+  // Unsent edits: stay in the editor. The welcome would only offer "Connect & load",
+  // which replaces them; Send asks for the port itself.
+  if (!onWelcome && dirty) {
+    toast('i', "Feel Fader connected. Your local edits haven't been sent yet.");
+    renderConnState();
+    return;
+  }
   // Grant needed → surface Start on the welcome screen (re-show it if we already left, e.g. after skip).
   if (!onWelcome) showWelcome();
   showStartBtn();
@@ -6391,14 +6456,30 @@ async function doSend() {
   const isNoOpSend = !wasDirty && deviceConfirmedMatch;
   const sendButtons = [...document.querySelectorAll('[data-send-button]')];
   sendButtons.forEach(btn => { btn.disabled = true; btn.textContent = '…sending'; btn.classList.remove('sent','review','idle'); });
+  // The editor stays live during the write, so remember what was really sent.
+  dropLegacyBankTags(cfg);
+  const sentCfg = cloneConfig(cfg);
   try {
-    const ackHash = await serialRequest('CMD_W', deviceConfigJson(cfg), 5000);
+    const ackHash = await serialRequest('CMD_W', deviceConfigJson(sentCfg), 5000);
     // protocolVersion 1: ackHash === '' (legacy fire-and-forget, dnešní chování)
     if (protocolVersion === 2 && ackHash) {
       storageSet(LS_HASH_KEY, ackHash.trim());
       DEVICE_INFO.config_hash = ackHash.trim();
     }
     cfgSave();
+    if (configSignature(cfg) !== configSignature(sentCfg)) {
+      // Edited while sending: the device has sentCfg, the newer edits stay unsent.
+      _syncedConfigSnapshot = sentCfg;
+      _undoConfigHistory = [cloneConfig(sentCfg)];
+      _lastRenderedConfig = cloneConfig(cfg);
+      dirty = true;
+      _sendConfirmed = false;
+      sendButtons.forEach(btn => { btn.disabled = false; btn.textContent = t('btn.send'); });
+      runValidation();
+      renderMidiDiagnostics();
+      toast('i', 'Sent. Edits made in the meantime are not on the device yet.');
+      return;
+    }
     dirty = false;
     _sendConfirmed = !isNoOpSend;
     markConfigSynced();
@@ -7913,7 +7994,10 @@ function skipWelcome({ intro = false } = {}) {
   // bank name from both memory and the localStorage backup within ~700ms,
   // no undo, no warning. `cfg` is already the correct value here (set from
   // _savedCfg at module load) — just establish the synced baseline against it.
-  if (_savedCfg) { markConfigSynced(); render(); } else { loadDefaultDemoConfig(); }
+  // Coming back from "Show intro again" (or a welcome re-shown later) is not an
+  // entry: the edits, their undo history and the unsent state stay as they are.
+  if (_welcomeExited) render();
+  else if (_savedCfg) { markConfigSynced(); render(); } else { loadDefaultDemoConfig(); }
   // The click always glides the controller into the app (Frank 2026-10-06: the instant
   // cut made it "skočí dolů" on a phone); the greeting only for a stored owner name
   // (launch audit U-3: the nameless "Welcome" held an empty page for ~4 s).
@@ -8784,6 +8868,9 @@ document.addEventListener('pointerdown', event => {
 // Covers both directions: focus leaving to something after the popover, and
 // Shift+Tab from the search field back onto Browse… itself.
 document.addEventListener('focusout', event => {
+  // Focus moved by a mouse press is not tabbing out: the pointerdown handler above
+  // closes on a press outside, and Browse… closes with its own click.
+  if (_pointerPressed) return;
   const pop = event.target.closest('.library-popover:not([hidden])');
   if (!pop) return;
   const bi = Number(pop.id.split('-').pop());
@@ -9013,6 +9100,12 @@ function saveCustomPreset() {
   // would set the object's prototype and silently vanish on reload.
   if (['__proto__','prototype','constructor'].includes(name)) { toast('e','Choose a different setup name'); return; }
   const preset = customPresetFromBank(cfg.banks[activeBank]);
+  // Editing changes the name and the included parts, never the saved content: the
+  // active bank is usually a different one. Only a newly included part comes from it.
+  const edited = _editingCustomPresetName && customLibraryPresets[_editingCustomPresetName];
+  if (edited) ['mapping','roller','articulations','icon'].forEach(key => {
+    if (Object.hasOwn(preset, key) && Object.hasOwn(edited, key)) preset[key] = cloneConfig(edited[key]);
+  });
   if (!isValidCustomPreset(preset)) { toast('e','Choose at least one part to include'); return; }
   const existingName = Object.keys(customLibraryPresets).find(item => item.toLowerCase() === name.toLowerCase());
   const sameEditedPreset = existingName && existingName === _editingCustomPresetName;
